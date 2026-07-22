@@ -37,6 +37,26 @@ public enum QueryPredicateError: Error {
     case textContentUnavailable
 }
 
+private struct QueryCaptureMaterialization {
+    static let missing = QueryCaptureMaterialization(name: nil, nameComponents: [], metadata: [:])
+
+    let name: String?
+    let nameComponents: [String]
+    let metadata: [String: String]
+}
+
+private struct QueryCaptureDescriptor {
+    let name: String?
+    let nameComponents: [String]
+}
+
+private struct QueryPatternMaterializationMetadata {
+    static let empty = QueryPatternMaterializationMetadata(matchMetadata: [:], captureMetadata: [:])
+
+    let matchMetadata: [String: String]
+    let captureMetadata: [Int: [String: String]]
+}
+
 /// An object that represents a collection of tree-sitter query statements.
 ///
 /// Typically, query definitions are stored in a `.scm` file.
@@ -45,6 +65,8 @@ public enum QueryPredicateError: Error {
 public final class Query: Sendable {
     let internalQueryPointer: SendableOpaquePointer
     let predicateList: [[Predicate]]
+    private let captureDescriptors: [QueryCaptureDescriptor]
+    private let patternMaterializationMetadata: [QueryPatternMaterializationMetadata]
 
     /// Construct a query object from scm data
     ///
@@ -72,8 +94,24 @@ public final class Query: Sendable {
             throw QueryError(offset: errorOffset, internalError: queryError)
         }
 
+		var shouldDeleteQuery = true
+		defer {
+			if shouldDeleteQuery {
+				ts_query_delete(queryPtr)
+			}
+		}
+
+        let predicateList = try PredicateParser().predicates(in: queryPtr)
+        let captureDescriptors = Self.captureDescriptors(in: queryPtr)
+
         self.internalQueryPointer = SendableOpaquePointer(queryPtr)
-        self.predicateList = try PredicateParser().predicates(in: queryPtr)
+        self.predicateList = predicateList
+        self.captureDescriptors = captureDescriptors
+        self.patternMaterializationMetadata = Self.patternMaterializationMetadata(
+            predicates: predicateList,
+            captureDescriptors: captureDescriptors
+        )
+		shouldDeleteQuery = false
     }
 
 	/// Construct a query object from scm data located at a url
@@ -169,6 +207,89 @@ public final class Query: Sendable {
 
         return false
     }
+
+    fileprivate func captureMaterialization(for captureIndex: Int, patternIndex: Int) -> QueryCaptureMaterialization {
+        guard captureDescriptors.indices.contains(captureIndex) else {
+            return .missing
+        }
+
+        let descriptor = captureDescriptors[captureIndex]
+        let metadata = patternMaterializationMetadata.indices.contains(patternIndex)
+            ? patternMaterializationMetadata[patternIndex].captureMetadata[captureIndex] ?? [:]
+            : [:]
+
+        return QueryCaptureMaterialization(
+            name: descriptor.name,
+            nameComponents: descriptor.nameComponents,
+            metadata: metadata
+        )
+    }
+
+    fileprivate func materializationMetadata(for patternIndex: Int) -> QueryPatternMaterializationMetadata {
+        guard patternMaterializationMetadata.indices.contains(patternIndex) else {
+            return .empty
+        }
+
+        return patternMaterializationMetadata[patternIndex]
+    }
+
+    fileprivate func predicatesIfPresent(for patternIndex: Int) -> [Predicate] {
+        guard predicateList.indices.contains(patternIndex) else {
+            return []
+        }
+
+        return predicateList[patternIndex]
+    }
+
+    private static func captureDescriptors(in query: OpaquePointer) -> [QueryCaptureDescriptor] {
+        (0..<Int(ts_query_capture_count(query))).map { captureIndex in
+            var length: UInt32 = 0
+            let name = ts_query_capture_name_for_id(query, UInt32(captureIndex), &length).map(String.init(cString:))
+
+            return QueryCaptureDescriptor(
+                name: name,
+                nameComponents: name?.components(separatedBy: ".") ?? []
+            )
+        }
+    }
+
+    private static func patternMaterializationMetadata(
+        predicates predicateList: [[Predicate]],
+        captureDescriptors: [QueryCaptureDescriptor]
+    ) -> [QueryPatternMaterializationMetadata] {
+        let captureIndicesByName = Dictionary(
+            uniqueKeysWithValues: captureDescriptors.enumerated().compactMap { captureIndex, descriptor in
+                descriptor.name.map { ($0, captureIndex) }
+            }
+        )
+
+        return predicateList.map { predicates in
+            var matchMetadata: [String: String] = [:]
+            var captureMetadata: [Int: [String: String]] = [:]
+
+            for predicate in predicates {
+                guard case let .set(captureName, key, value) = predicate else {
+                    continue
+                }
+
+                guard let captureName else {
+                    matchMetadata[key] = value
+                    continue
+                }
+
+                guard let captureIndex = captureIndicesByName[captureName] else {
+                    continue
+                }
+
+                captureMetadata[captureIndex, default: [:]][key] = value
+            }
+
+            return QueryPatternMaterializationMetadata(
+                matchMetadata: matchMetadata,
+                captureMetadata: captureMetadata
+            )
+        }
+    }
 }
 
 public struct QueryCapture {
@@ -177,56 +298,37 @@ public struct QueryCapture {
     public let nameComponents: [String]
     public let patternIndex: Int
 	public let metadata: [String: String]
+	private let captureName: String?
 
 	/// The language injection depth.
 	public let depth: Int
 
-	init?(tsCapture: TSQueryCapture, internalTree: Tree, name: String?, patternIndex: Int, metadata: [String: String], depth: Int) {
+	fileprivate init?(
+		tsCapture: TSQueryCapture,
+		internalTree: Tree,
+		materialization: QueryCaptureMaterialization,
+		patternIndex: Int,
+		depth: Int
+	) {
 		guard let node = Node(internalNode: tsCapture.node, internalTree: internalTree) else {
             return nil
         }
 
         self.node = node
         self.index = Int(tsCapture.index)
-        self.nameComponents = name?.components(separatedBy: ".") ?? []
+        self.nameComponents = materialization.nameComponents
         self.patternIndex = patternIndex
-		self.metadata = metadata
+		self.metadata = materialization.metadata
+		self.captureName = materialization.name
 		self.depth = depth
     }
-
-	init?(tsCapture: TSQueryCapture, internalTree: Tree, query: Query?, patternIndex: Int, depth: Int) {
-		let name = query?.captureName(for: Int(tsCapture.index))
-
-		let predicates = query?.predicates(for: patternIndex) ?? []
-
-		let metadata = name.map { QueryCapture.evaluateDirectives(predicates, with: $0) } ?? [:]
-
-		self.init(tsCapture: tsCapture, internalTree: internalTree, name: name, patternIndex: patternIndex, metadata: metadata, depth: depth)
-	}
-
-	private static func evaluateDirectives(_ predicates: [Predicate], with name: String) -> [String: String] {
-		let pairs = predicates.compactMap { predicate -> (String, String)? in
-			switch predicate {
-			case let .set(captureName: captureName, key: key, value: value):
-				if captureName == name {
-					return (key, value)
-				}
-			default:
-				break
-			}
-
-			return nil
-		}
-
-		return Dictionary(pairs, uniquingKeysWith: { $1 })
-	}
 
     public var range: NSRange {
         return node.range
     }
 
     public var name: String? {
-        return nameComponents.joined(separator: ".")
+        return captureName
     }
 }
 
@@ -359,33 +461,29 @@ public final class QueryCursor {
 
         let captureBuffer = UnsafeBufferPointer<TSQueryCapture>(start: match.captures,
                                                                 count: Int(match.capture_count))
+        let bufferIndex = Int(index)
+        guard captureBuffer.indices.contains(bufferIndex) else {
+            return nil
+        }
 
-        let capture = captureBuffer[Int(index)]
+        let patternIndex = Int(match.pattern_index)
+        let capture = captureBuffer[bufferIndex]
+        let materialization = activeQuery?.captureMaterialization(
+            for: Int(capture.index),
+            patternIndex: patternIndex
+        ) ?? .missing
 
 		return QueryCapture(
 			tsCapture: capture,
 			internalTree: internalTree,
-			query: activeQuery,
-			patternIndex: Int(match.pattern_index),
+			materialization: materialization,
+			patternIndex: patternIndex,
 			depth: depth
 		)
     }
 }
 
 extension QueryCursor: Sequence, IteratorProtocol {
-	private func evaluateDirectives(_ predicates: [Predicate]) -> [String: String] {
-		let pairs = predicates.compactMap { predicate -> (String, String)? in
-			switch predicate {
-			case .set(captureName: nil, key: let key, value: let value):
-				return (key, value)
-			default:
-				return nil
-			}
-		}
-
-		return Dictionary(pairs, uniquingKeysWith: { $1 })
-	}
-
     public func next() -> QueryMatch? {
         var match = TSQueryMatch(id: 0, pattern_index: 0, capture_count: 0, captures: nil)
 
@@ -397,17 +495,28 @@ extension QueryCursor: Sequence, IteratorProtocol {
                                                                 count: Int(match.capture_count))
 
         let patternIndex = Int(match.pattern_index)
-        let predicates = activeQuery?.predicates(for: patternIndex) ?? []
-		let metadata = evaluateDirectives(predicates)
+        let predicates = activeQuery?.predicatesIfPresent(for: patternIndex) ?? []
+        let patternMetadata = activeQuery?.materializationMetadata(for: patternIndex) ?? .empty
 
-		let captures = captureBuffer.compactMap({
-			return QueryCapture(tsCapture: $0, internalTree: internalTree, query: activeQuery, patternIndex: patternIndex, depth: depth)
-		})
+		let captures = captureBuffer.compactMap {
+			let materialization = activeQuery?.captureMaterialization(
+				for: Int($0.index),
+				patternIndex: patternIndex
+			) ?? .missing
+
+			return QueryCapture(
+				tsCapture: $0,
+				internalTree: internalTree,
+				materialization: materialization,
+				patternIndex: patternIndex,
+				depth: depth
+			)
+		}
 
         return QueryMatch(id: Int(match.id),
                           patternIndex: Int(match.pattern_index),
                           captures: captures,
                           predicates: predicates,
-						  metadata: metadata)
+						  metadata: patternMetadata.matchMetadata)
     }
 }
