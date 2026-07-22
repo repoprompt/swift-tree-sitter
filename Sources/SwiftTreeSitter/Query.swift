@@ -57,6 +57,20 @@ private struct QueryPatternMaterializationMetadata {
     let captureMetadata: [Int: [String: String]]
 }
 
+private struct DirectHighlightRecord {
+    let nameComponents: [String]
+    let tsRange: TSRange
+    let rangeLowerBound: Int
+    let depth: Int
+    let patternIndex: Int
+    let ordinal: Int
+}
+
+private struct RawQueryCapture {
+    let capture: TSQueryCapture
+    let patternIndex: Int
+}
+
 /// An object that represents a collection of tree-sitter query statements.
 ///
 /// Typically, query definitions are stored in a `.scm` file.
@@ -223,6 +237,19 @@ public final class Query: Sendable {
             nameComponents: descriptor.nameComponents,
             metadata: metadata
         )
+    }
+
+    fileprivate func highlightNameComponents(for captureIndex: Int) -> [String]? {
+        guard captureDescriptors.indices.contains(captureIndex) else {
+            return nil
+        }
+
+        let descriptor = captureDescriptors[captureIndex]
+        guard descriptor.name != nil, descriptor.nameComponents.isEmpty == false else {
+            return nil
+        }
+
+        return descriptor.nameComponents
     }
 
     fileprivate func materializationMetadata(for patternIndex: Int) -> QueryPatternMaterializationMetadata {
@@ -396,6 +423,7 @@ public final class QueryCursor {
     let internalCursor: OpaquePointer
 	let internalTree: Tree
 	let depth: Int
+	private var hasAdvanced = false
 
     public private(set) var activeQuery: Query?
 
@@ -418,6 +446,7 @@ public final class QueryCursor {
     /// - Parameter node: the root node for the query
     public func execute(query: Query, node: Node) {
         self.activeQuery = query
+		hasAdvanced = false
 
         ts_query_cursor_exec(internalCursor, query.internalQuery, node.internalNode)
     }
@@ -452,6 +481,84 @@ public final class QueryCursor {
     }
 
     public func nextCapture() -> QueryCapture? {
+        guard let rawCapture = nextRawCapture() else {
+            return nil
+        }
+
+        let capture = rawCapture.capture
+        let patternIndex = rawCapture.patternIndex
+        let materialization = activeQuery?.captureMaterialization(
+            for: Int(capture.index),
+            patternIndex: patternIndex
+        ) ?? .missing
+
+		return QueryCapture(
+			tsCapture: capture,
+			internalTree: internalTree,
+			materialization: materialization,
+			patternIndex: patternIndex,
+			depth: depth
+		)
+    }
+
+    func directHighlights() -> [NamedRange] {
+        guard hasAdvanced == false else {
+            return AnySequence<QueryMatch>(self).highlights()
+        }
+        guard let activeQuery else {
+            return []
+        }
+
+        var records: [DirectHighlightRecord] = []
+        var ordinal = 0
+        var previousDepth: Int?
+        var previousRangeLowerBound: Int?
+        var requiresGlobalSort = false
+
+        while let rawCapture = nextRawCapture() {
+            defer { ordinal += 1 }
+
+            let capture = rawCapture.capture
+            guard let nameComponents = activeQuery.highlightNameComponents(for: Int(capture.index)),
+                  let tsRange = Self.tsRange(for: capture.node)
+            else {
+                continue
+            }
+
+            let rangeLowerBound = tsRange.bytes.range.lowerBound
+            if let previousDepth, let previousRangeLowerBound,
+               depth < previousDepth || (depth == previousDepth && rangeLowerBound < previousRangeLowerBound)
+            {
+                requiresGlobalSort = true
+            }
+
+            records.append(
+                DirectHighlightRecord(
+                    nameComponents: nameComponents,
+                    tsRange: tsRange,
+                    rangeLowerBound: rangeLowerBound,
+                    depth: depth,
+                    patternIndex: rawCapture.patternIndex,
+                    ordinal: ordinal
+                )
+            )
+            previousDepth = depth
+            previousRangeLowerBound = rangeLowerBound
+        }
+
+        if requiresGlobalSort {
+            records.sort(by: Self.directHighlightLessThan)
+        } else {
+            Self.sortEqualStartGroups(in: &records)
+        }
+
+        return records.map {
+            NamedRange(nameComponents: $0.nameComponents, tsRange: $0.tsRange)
+        }
+    }
+
+    private func nextRawCapture() -> RawQueryCapture? {
+        hasAdvanced = true
         var match = TSQueryMatch(id: 0, pattern_index: 0, capture_count: 0, captures: nil)
         var index: UInt32 = 0
 
@@ -466,25 +573,73 @@ public final class QueryCursor {
             return nil
         }
 
-        let patternIndex = Int(match.pattern_index)
-        let capture = captureBuffer[bufferIndex]
-        let materialization = activeQuery?.captureMaterialization(
-            for: Int(capture.index),
-            patternIndex: patternIndex
-        ) ?? .missing
+        return RawQueryCapture(
+            capture: captureBuffer[bufferIndex],
+            patternIndex: Int(match.pattern_index)
+        )
+    }
 
-		return QueryCapture(
-			tsCapture: capture,
-			internalTree: internalTree,
-			materialization: materialization,
-			patternIndex: patternIndex,
-			depth: depth
-		)
+    private static func tsRange(for node: TSNode) -> TSRange? {
+        guard ts_node_is_null(node) == false else {
+            return nil
+        }
+
+        let points = Point(internalPoint: ts_node_start_point(node))..<Point(internalPoint: ts_node_end_point(node))
+        let bytes = ts_node_start_byte(node)..<ts_node_end_byte(node)
+
+        return TSRange(points: points, bytes: bytes)
+    }
+
+    private static func directHighlightLessThan(_ lhs: DirectHighlightRecord, _ rhs: DirectHighlightRecord) -> Bool {
+        if lhs.depth != rhs.depth {
+            return lhs.depth < rhs.depth
+        }
+        if lhs.rangeLowerBound != rhs.rangeLowerBound {
+            return lhs.rangeLowerBound < rhs.rangeLowerBound
+        }
+
+        return equalStartHighlightLessThan(lhs, rhs)
+    }
+
+    private static func equalStartHighlightLessThan(_ lhs: DirectHighlightRecord, _ rhs: DirectHighlightRecord) -> Bool {
+        if lhs.nameComponents.count != rhs.nameComponents.count {
+            return lhs.nameComponents.count < rhs.nameComponents.count
+        }
+        if lhs.patternIndex != rhs.patternIndex {
+            return lhs.patternIndex < rhs.patternIndex
+        }
+
+        return lhs.ordinal < rhs.ordinal
+    }
+
+    private static func sortEqualStartGroups(in records: inout [DirectHighlightRecord]) {
+        var groupStart = records.startIndex
+
+        while groupStart < records.endIndex {
+            var groupEnd = records.index(after: groupStart)
+            let groupDepth = records[groupStart].depth
+            let groupRangeLowerBound = records[groupStart].rangeLowerBound
+
+            while groupEnd < records.endIndex,
+                  records[groupEnd].depth == groupDepth,
+                  records[groupEnd].rangeLowerBound == groupRangeLowerBound
+            {
+                groupEnd = records.index(after: groupEnd)
+            }
+
+            if records.distance(from: groupStart, to: groupEnd) > 1 {
+                let sortedGroup = records[groupStart..<groupEnd].sorted(by: equalStartHighlightLessThan)
+                records.replaceSubrange(groupStart..<groupEnd, with: sortedGroup)
+            }
+
+            groupStart = groupEnd
+        }
     }
 }
 
 extension QueryCursor: Sequence, IteratorProtocol {
     public func next() -> QueryMatch? {
+		hasAdvanced = true
         var match = TSQueryMatch(id: 0, pattern_index: 0, capture_count: 0, captures: nil)
 
         if ts_query_cursor_next_match(internalCursor, &match) == false {

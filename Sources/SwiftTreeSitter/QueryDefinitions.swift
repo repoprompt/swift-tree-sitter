@@ -160,6 +160,13 @@ extension Sequence where Element == QueryMatch {
 	}
 }
 
+extension QueryCursor {
+	/// Interpret a concrete cursor using the "highlights.scm" definition without materializing matches.
+	public func highlights() -> [NamedRange] {
+		directHighlights()
+	}
+}
+
 @available(*, deprecated, message: "Please use ResolvingQueryMatchSequence")
 extension ResolvingQueryCursor {
 	public func injections() -> [NamedRange] {

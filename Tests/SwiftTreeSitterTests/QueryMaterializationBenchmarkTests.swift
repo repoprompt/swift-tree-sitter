@@ -22,6 +22,9 @@ final class QueryMaterializationBenchmarkTests: XCTestCase {
         let referenceCounts = Self.exhaustMatches(query: query, root: root, tree: tree)
         XCTAssertGreaterThan(referenceCounts.matches, 0)
         XCTAssertGreaterThan(referenceCounts.captures, 0)
+        let genericReference = Self.genericHighlights(query: query, root: root, tree: tree)
+        XCTAssertEqual(genericReference.count, referenceCounts.captures)
+        XCTAssertEqual(Self.materializeHighlights(query: query, root: root, tree: tree), genericReference)
 
         for _ in 0 ..< 5 {
             let counts = Self.exhaustMatches(query: query, root: root, tree: tree)
@@ -29,8 +32,8 @@ final class QueryMaterializationBenchmarkTests: XCTestCase {
             XCTAssertEqual(counts.captures, referenceCounts.captures)
         }
         for _ in 0 ..< 5 {
-            let highlightCount = Self.materializeHighlights(query: query, root: root, tree: tree)
-            XCTAssertEqual(highlightCount, referenceCounts.captures)
+            let highlights = Self.materializeHighlights(query: query, root: root, tree: tree)
+            XCTAssertEqual(highlights, genericReference)
         }
 
         var rawSamplesMS: [Double] = []
@@ -45,9 +48,9 @@ final class QueryMaterializationBenchmarkTests: XCTestCase {
         var highlightsSamplesMS: [Double] = []
         for _ in 0 ..< 20 {
             let start = ProcessInfo.processInfo.systemUptime
-            let highlightCount = Self.materializeHighlights(query: query, root: root, tree: tree)
+            let highlights = Self.materializeHighlights(query: query, root: root, tree: tree)
             highlightsSamplesMS.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
-            XCTAssertEqual(highlightCount, referenceCounts.captures)
+            XCTAssertEqual(highlights, genericReference)
         }
 
         let rawSummary = Self.summary(rawSamplesMS)
@@ -66,6 +69,7 @@ final class QueryMaterializationBenchmarkTests: XCTestCase {
                 "highlights_max_ms=\(Self.milliseconds(highlightsSummary.max))",
                 "matches=\(referenceCounts.matches)",
                 "captures=\(referenceCounts.captures)",
+                "exact_parity=true",
             ].joined(separator: " ")
         )
     }
@@ -112,8 +116,16 @@ final class QueryMaterializationBenchmarkTests: XCTestCase {
         return (matchCount, captureCount)
     }
 
-    private static func materializeHighlights(query: Query, root: Node, tree: MutableTree) -> Int {
-        query.execute(node: root, in: tree).highlights().count
+    private static func materializeHighlights(query: Query, root: Node, tree: MutableTree) -> [NamedRange] {
+        query.execute(node: root, in: tree).highlights()
+    }
+
+    private static func genericHighlights(query: Query, root: Node, tree: MutableTree) -> [NamedRange] {
+        genericHighlights(query.execute(node: root, in: tree))
+    }
+
+    private static func genericHighlights(_ sequence: some Sequence<QueryMatch>) -> [NamedRange] {
+        sequence.highlights()
     }
 
     private static func summary(_ samples: [Double]) -> (median: Double, p95: Double, max: Double) {
